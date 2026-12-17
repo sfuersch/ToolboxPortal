@@ -50,7 +50,31 @@ public class ThgScrapingService
             .Trim();
     }
 
-    public async Task<List<ThgReferralEntry>> GetReferralEntriesAsync()
+    public Task<List<ThgReferralEntry>> GetReferralEntriesAsync() =>
+        ReadReferralEntriesAsync(captureScreenshot: false);
+
+    public async Task<ThgScrapingResult> RunHealthCheckAsync()
+    {
+        try
+        {
+            var entries = await ReadReferralEntriesAsync(captureScreenshot: true);
+            return ThgScrapingResult.Ok(
+                $"Login und Referral-Abgleich erfolgreich. {entries.Count} Einträge gelesen. Keine Mails versendet.");
+        }
+        catch (InvalidOperationException ex)
+        {
+            return ThgScrapingResult.Fail(ex.Message);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("THG Scraping-Test fehlgeschlagen ({ErrorType}).",
+                ex.GetType().Name);
+            return ThgScrapingResult.Fail(
+                $"Scraping-Test fehlgeschlagen ({ex.GetType().Name}). Versand nicht freigegeben.");
+        }
+    }
+
+    private async Task<List<ThgReferralEntry>> ReadReferralEntriesAsync(bool captureScreenshot)
     {
         var loginUrl = _configuration["ThgScraping:LoginUrl"];
         var referralUrl = _configuration["ThgScraping:ReferralUrl"];
@@ -58,211 +82,154 @@ public class ThgScrapingService
         var password = _configuration["ThgScraping:Password"];
         var headless = bool.Parse(_configuration["ThgScraping:Headless"] ?? "true");
 
-        if (string.IsNullOrWhiteSpace(loginUrl))
-            throw new InvalidOperationException("LoginUrl ist nicht konfiguriert.");
+        if (!Uri.TryCreate(loginUrl, UriKind.Absolute, out var loginUri)
+            || loginUri.Scheme != Uri.UriSchemeHttps)
+            throw new InvalidOperationException("Gültige HTTPS-LoginUrl fehlt.");
 
-        if (string.IsNullOrWhiteSpace(referralUrl))
-            throw new InvalidOperationException("ReferralUrl ist nicht konfiguriert.");
+        if (!Uri.TryCreate(referralUrl, UriKind.Absolute, out var referralUri)
+            || referralUri.Scheme != Uri.UriSchemeHttps
+            || !SameOrigin(loginUri, referralUri))
+            throw new InvalidOperationException("Gültige HTTPS-ReferralUrl derselben Website fehlt.");
 
         if (string.IsNullOrWhiteSpace(username) || string.IsNullOrWhiteSpace(password))
             throw new InvalidOperationException("Benutzername oder Passwort ist nicht konfiguriert.");
 
         using var playwright = await Playwright.CreateAsync();
-
         await using var browser = await playwright.Chromium.LaunchAsync(
-            new BrowserTypeLaunchOptions
-            {
-                Headless = headless
-            });
-
+            new BrowserTypeLaunchOptions { Headless = headless });
         var page = await browser.NewPageAsync();
 
-        await page.GotoAsync(loginUrl, new PageGotoOptions
+        var loginResponse = await page.GotoAsync(loginUri.AbsoluteUri, new PageGotoOptions
         {
             WaitUntil = WaitUntilState.NetworkIdle,
             Timeout = 60000
         });
 
+        await EnsureNoSecurityChallengeAsync(page, "Vor Login", captureScreenshot, loginResponse);
         await AcceptCookiesIfVisible(page);
+        await EnsureNoSecurityChallengeAsync(page, "Vor Login", captureScreenshot, loginResponse);
 
-        var contentBeforeLogin = await page.ContentAsync();
-
-        if (ContainsSecurityChallenge(contentBeforeLogin))
-            throw new InvalidOperationException(await DescribeChallengeAsync(
-                page, contentBeforeLogin, "Vor Login", captureScreenshot: false));
+        if (!Uri.TryCreate(page.Url, UriKind.Absolute, out var actualLogin)
+            || !SameOrigin(loginUri, actualLogin)
+            || !await page.Locator("[data-testid='loginEmail']").First.IsVisibleAsync()
+            || !await page.Locator("#password").First.IsVisibleAsync()
+            || !await page.Locator("button[type='submit']").First.IsVisibleAsync())
+            throw new InvalidOperationException("Erwartetes Login-Formular nicht sichtbar. Versand gesperrt.");
 
         await page.FillAsync("[data-testid='loginEmail']", username);
         await page.FillAsync("#password", password);
         await page.ClickAsync("button[type='submit']");
-
         await page.WaitForLoadStateAsync(LoadState.NetworkIdle);
         await page.WaitForTimeoutAsync(6000);
 
-        var contentAfterLogin = await page.ContentAsync();
+        await EnsureNoSecurityChallengeAsync(page, "Nach Login", false);
+        if (!Uri.TryCreate(page.Url, UriKind.Absolute, out var afterLogin)
+            || !SameOrigin(loginUri, afterLogin)
+            || afterLogin.AbsolutePath.Contains("login", StringComparison.OrdinalIgnoreCase)
+            || await page.Locator("#password").First.IsVisibleAsync())
+            throw new InvalidOperationException("Login nicht bestätigt. Versand gesperrt.");
 
-        if (ContainsSecurityChallenge(contentAfterLogin))
-            throw new InvalidOperationException(await DescribeChallengeAsync(
-                page, contentAfterLogin, "Nach Login", captureScreenshot: false));
-
-        if (page.Url.Contains("login", StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException("Login fehlgeschlagen oder weiterhin auf Login-Seite.");
-
-        await page.GotoAsync(referralUrl, new PageGotoOptions
+        var referralResponse = await page.GotoAsync(referralUri.AbsoluteUri, new PageGotoOptions
         {
             WaitUntil = WaitUntilState.NetworkIdle,
             Timeout = 60000
         });
+        await page.WaitForTimeoutAsync(6000);
+        await EnsureNoSecurityChallengeAsync(page, "Referral-Seite", false, referralResponse);
 
-        await page.WaitForTimeoutAsync(3000);
-
-        var referralContent = await page.ContentAsync();
-
-        if (ContainsSecurityChallenge(referralContent))
-            throw new InvalidOperationException(await DescribeChallengeAsync(
-                page, referralContent, "Referral-Seite", captureScreenshot: false));
-
+        if (!Uri.TryCreate(page.Url, UriKind.Absolute, out var actualReferral)
+            || !SameOrigin(referralUri, actualReferral)
+            || !string.Equals(referralUri.AbsolutePath.TrimEnd('/'),
+                actualReferral.AbsolutePath.TrimEnd('/'), StringComparison.OrdinalIgnoreCase)
+            || await page.Locator("#password").First.IsVisibleAsync())
+            throw new InvalidOperationException("Erwartete Referral-Seite nicht erreicht. Versand gesperrt.");
 
         var entriesJson = await page.EvaluateAsync<string>(
-    """
-    () => {
-        const result = [];
-
-        const rows = Array.from(document.querySelectorAll('tbody tr'));
-
-        for (const row of rows) {
-            const cells = Array.from(row.querySelectorAll('td'));
-
-            if (cells.length < 4) {
-                continue;
-            }
-
-            const name = (cells[0].innerText || "").trim();
-            const registrationDate = (cells[1].innerText || "").trim();
-            const status = (cells[2].innerText || "").trim();
-            const amount = (cells[3].innerText || "").trim();
-
-            if (!name) {
-                continue;
-            }
-
-            result.push({
-                name,
-                registrationDate,
-                status,
-                amount
+        """
+        () => {
+            const visible = el => el.getClientRects().length > 0
+                && getComputedStyle(el).visibility !== 'hidden';
+            const normalized = s => (s || '').trim().toLowerCase();
+            const tables = Array.from(document.querySelectorAll('table')).filter(visible);
+            const candidates = tables.filter(table => {
+                const headers = Array.from(table.querySelectorAll('thead th')).map(
+                    th => normalized(th.innerText));
+                return headers.length >= 4
+                    && /name|freund|kunde|empfehl|geworben/.test(headers[0])
+                    && /datum|date|registr/.test(headers[1])
+                    && /status/.test(headers[2])
+                    && /betrag|prämie|bonus|amount|vergütung|gutschrift|auszahlung/.test(headers[3]);
             });
+            if (candidates.length !== 1) return JSON.stringify({error:"Referral-Tabelle nicht eindeutig erkannt."});
+            const table = candidates[0];
+            const rows = Array.from(table.querySelectorAll('tbody tr')).filter(visible);
+            if (!rows.length) return JSON.stringify({error:"Keine Referral-Datenzeilen gefunden."});
+            const entries = [];
+            for (const row of rows) {
+                const cells = Array.from(row.querySelectorAll('td'));
+                if (cells.length < 4) return JSON.stringify({error:"Unerwartete Tabellenzeile."});
+                const [name, registrationDate, status, amount] =
+                    cells.slice(0, 4).map(cell => (cell.innerText || "").trim());
+                if (!name || !registrationDate || !status)
+                    return JSON.stringify({error:"Unvollständige Referral-Datenzeile."});
+                entries.push({name, registrationDate, status, amount});
+            }
+            return JSON.stringify({entries});
         }
+        """);
 
-        return JSON.stringify(result);
-    }
-    """);
+        using var result = JsonDocument.Parse(entriesJson);
+        if (result.RootElement.TryGetProperty("error", out var error))
+            throw new InvalidOperationException($"{error.GetString()} Versand gesperrt.");
 
         var entries = JsonSerializer.Deserialize<List<ThgReferralEntry>>(
-            entriesJson,
-            new JsonSerializerOptions
-            {
-                PropertyNameCaseInsensitive = true
-            }) ?? new List<ThgReferralEntry>();
+            result.RootElement.GetProperty("entries").GetRawText(),
+            new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
 
+        if (entries == null || entries.Count == 0)
+            throw new InvalidOperationException("Keine plausiblen Referral-Daten. Versand gesperrt.");
+
+        _logger.LogInformation("THG Registrierungsabgleich: {Count} Referral-Einträge gelesen.", entries.Count);
         return entries;
     }
 
-    public async Task<ThgScrapingResult> RunHealthCheckAsync()
+    private static bool SameOrigin(Uri expected, Uri actual) =>
+        expected.Scheme == actual.Scheme
+        && string.Equals(expected.Host, actual.Host, StringComparison.OrdinalIgnoreCase)
+        && expected.Port == actual.Port;
+
+    private async Task EnsureNoSecurityChallengeAsync(
+        IPage page, string stage, bool captureScreenshot, IResponse? response = null)
     {
-        var loginUrl = _configuration["ThgScraping:LoginUrl"];
-        var username = _configuration["ThgScraping:Username"];
-        var password = _configuration["ThgScraping:Password"];
-        var headless = bool.Parse(_configuration["ThgScraping:Headless"] ?? "true");
+        var html = await page.ContentAsync();
+        var title = await page.TitleAsync();
+        var visibleText = await page.Locator("body").InnerTextAsync(
+            new LocatorInnerTextOptions { Timeout = 5000 });
 
-        if (string.IsNullOrWhiteSpace(loginUrl))
-        {
-            return ThgScrapingResult.Fail("LoginUrl ist nicht konfiguriert.");
-        }
+        // A Cloudflare CDN reference alone is not a security challenge.
+        // Keep all other previous matches and challenge-specific indicators.
+        var htmlChallenge = FindSecurityTerms(html)
+            .Any(term => !string.Equals(term, "cloudflare", StringComparison.OrdinalIgnoreCase))
+            || html.Contains("cf-chl-", StringComparison.OrdinalIgnoreCase)
+            || html.Contains("/cdn-cgi/challenge-platform/", StringComparison.OrdinalIgnoreCase)
+            || html.Contains("challenges.cloudflare.com", StringComparison.OrdinalIgnoreCase)
+            || html.Contains("turnstile", StringComparison.OrdinalIgnoreCase);
 
-        if (string.IsNullOrWhiteSpace(username) || string.IsNullOrWhiteSpace(password))
-        {
-            return ThgScrapingResult.Fail("Benutzername oder Passwort ist nicht konfiguriert.");
-        }
+        var visibleChallenge = FindSecurityTerms(visibleText).Length > 0
+            || FindSecurityTerms(title).Length > 0
+            || title.Contains("Just a moment", StringComparison.OrdinalIgnoreCase)
+            || visibleText.Contains("checking your browser", StringComparison.OrdinalIgnoreCase)
+            || visibleText.Contains("verify that you are human", StringComparison.OrdinalIgnoreCase)
+            || visibleText.Contains("bestätigen Sie, dass Sie ein Mensch sind", StringComparison.OrdinalIgnoreCase);
 
-        using var playwright = await Playwright.CreateAsync();
+        if (htmlChallenge || visibleChallenge || (response != null && !response.Ok))
+            throw new InvalidOperationException(await DescribeChallengeAsync(
+                page, html, stage, captureScreenshot));
 
-        await using var browser = await playwright.Chromium.LaunchAsync(
-            new BrowserTypeLaunchOptions
-            {
-                Headless = headless
-            });
-
-        var page = await browser.NewPageAsync();
-
-        await page.GotoAsync(loginUrl, new PageGotoOptions
-        {
-            WaitUntil = WaitUntilState.NetworkIdle,
-            Timeout = 60000
-        });
-        await AcceptCookiesIfVisible(page);
-
-        var contentBeforeLogin = await page.ContentAsync();
-
-        if (ContainsSecurityChallenge(contentBeforeLogin))
-        {
-            return ThgScrapingResult.Fail(await DescribeChallengeAsync(
-                page, contentBeforeLogin, "Vor Login", captureScreenshot: true));
-        }
-
-        await page.FillAsync("[data-testid='loginEmail']", username);
-
-        await page.FillAsync("#password", password);
-
-        await page.ClickAsync("button[type='submit']");
-
-        await page.WaitForLoadStateAsync(LoadState.NetworkIdle);
-
-        await Task.Delay(3000);
-
-        var currentUrl = page.Url;
-
-        var contentAfterLogin = await page.ContentAsync();
-
-        if (ContainsSecurityChallenge(contentAfterLogin))
-        {
-            return ThgScrapingResult.Fail(await DescribeChallengeAsync(
-                page, contentAfterLogin, "Nach Login", captureScreenshot: false));
-        }
-
-        if (currentUrl.Contains("login", StringComparison.OrdinalIgnoreCase))
-        {
-            return ThgScrapingResult.Fail("Login fehlgeschlagen oder weiterhin auf Login-Seite.");
-        }
-
-        var referralUrl = _configuration["ThgScraping:ReferralUrl"];
-
-        if (string.IsNullOrWhiteSpace(referralUrl))
-        {
-            return ThgScrapingResult.Fail("ReferralUrl ist nicht konfiguriert.");
-        }
-
-        await page.GotoAsync(referralUrl, new PageGotoOptions
-        {
-            WaitUntil = WaitUntilState.NetworkIdle,
-            Timeout = 60000
-        });
-
-        await page.WaitForTimeoutAsync(6000);
-
-        var referralContent = await page.ContentAsync();
-
-        if (ContainsSecurityChallenge(referralContent))
-        {
-            return ThgScrapingResult.Fail(await DescribeChallengeAsync(
-                page, referralContent, "Referral-Seite", captureScreenshot: false));
-        }
-
-        var referralTitle = await page.TitleAsync();
-
-        return ThgScrapingResult.Ok(
-            $"Login erfolgreich und Referral-Seite erreichbar. Titel: {referralTitle}, URL: {page.Url}");
-
-        
+        if (html.Contains("cloudflare", StringComparison.OrdinalIgnoreCase))
+            _logger.LogInformation(
+                "THG Scraping-Diagnose: Phase={Stage}; nur allgemeiner Cloudflare-HTML-Treffer, keine Challenge-Indikatoren.",
+                stage);
     }
 
     private static async Task AcceptCookiesIfVisible(IPage page)
@@ -312,10 +279,6 @@ public class ThgScrapingService
     private static string[] FindSecurityTerms(string value) =>
         SecurityTerms.Where(term =>
             value.Contains(term, StringComparison.OrdinalIgnoreCase)).ToArray();
-
-    // Do not weaken the existing safety gate based on diagnostics alone.
-    private static bool ContainsSecurityChallenge(string html) =>
-        FindSecurityTerms(html).Length > 0;
 
     private async Task<string> DescribeChallengeAsync(
         IPage page, string html, string stage, bool captureScreenshot)

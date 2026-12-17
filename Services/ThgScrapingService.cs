@@ -223,8 +223,19 @@ public class ThgScrapingService
             || visibleText.Contains("bestätigen Sie, dass Sie ein Mensch sind", StringComparison.OrdinalIgnoreCase);
 
         if (htmlChallenge || visibleChallenge || (response != null && !response.Ok))
+        {
+            var markers = new[] { "cf-chl-", "/cdn-cgi/challenge-platform/",
+                "challenges.cloudflare.com", "turnstile" }
+                .Where(marker => html.Contains(marker, StringComparison.OrdinalIgnoreCase));
+            var httpStatus = response?.Status.ToString() ?? "nicht verfügbar";
+            _logger.LogWarning(
+                "THG Scraping-Diagnose: Phase={Stage}; HTTP={HttpStatus}; HTML-Challenge={HtmlChallenge}; sichtbare Challenge={VisibleChallenge}; spezifische HTML-Indikatoren={Markers}; Titel-Treffer={TitleHits}.",
+                stage, httpStatus, htmlChallenge, visibleChallenge,
+                string.Join(", ", markers), string.Join(", ", FindSecurityTerms(title)));
+
             throw new InvalidOperationException(await DescribeChallengeAsync(
                 page, html, stage, captureScreenshot));
+        }
 
         if (html.Contains("cloudflare", StringComparison.OrdinalIgnoreCase))
             _logger.LogInformation(

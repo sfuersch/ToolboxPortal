@@ -9,10 +9,14 @@ namespace ToolboxPortal.Services;
 public class ThgScrapingService
 {
     private readonly IConfiguration _configuration;
+    private readonly ILogger<ThgScrapingService> _logger;
 
-    public ThgScrapingService(IConfiguration configuration)
+    public ThgScrapingService(
+        IConfiguration configuration,
+        ILogger<ThgScrapingService> logger)
     {
         _configuration = configuration;
+        _logger = logger;
     }
 
     public string NormalizeName(string value)
@@ -84,7 +88,8 @@ public class ThgScrapingService
         var contentBeforeLogin = await page.ContentAsync();
 
         if (ContainsSecurityChallenge(contentBeforeLogin))
-            throw new InvalidOperationException("Sicherheitsabfrage oder Captcha erkannt.");
+            throw new InvalidOperationException(await DescribeChallengeAsync(
+                page, contentBeforeLogin, "Vor Login", captureScreenshot: false));
 
         await page.FillAsync("[data-testid='loginEmail']", username);
         await page.FillAsync("#password", password);
@@ -92,6 +97,12 @@ public class ThgScrapingService
 
         await page.WaitForLoadStateAsync(LoadState.NetworkIdle);
         await page.WaitForTimeoutAsync(6000);
+
+        var contentAfterLogin = await page.ContentAsync();
+
+        if (ContainsSecurityChallenge(contentAfterLogin))
+            throw new InvalidOperationException(await DescribeChallengeAsync(
+                page, contentAfterLogin, "Nach Login", captureScreenshot: false));
 
         if (page.Url.Contains("login", StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("Login fehlgeschlagen oder weiterhin auf Login-Seite.");
@@ -107,7 +118,8 @@ public class ThgScrapingService
         var referralContent = await page.ContentAsync();
 
         if (ContainsSecurityChallenge(referralContent))
-            throw new InvalidOperationException("Sicherheitsabfrage auf Referral-Seite erkannt.");
+            throw new InvalidOperationException(await DescribeChallengeAsync(
+                page, referralContent, "Referral-Seite", captureScreenshot: false));
 
 
         var entriesJson = await page.EvaluateAsync<string>(
@@ -193,7 +205,8 @@ public class ThgScrapingService
 
         if (ContainsSecurityChallenge(contentBeforeLogin))
         {
-            return ThgScrapingResult.Fail("Sicherheitsabfrage oder Captcha erkannt.");
+            return ThgScrapingResult.Fail(await DescribeChallengeAsync(
+                page, contentBeforeLogin, "Vor Login", captureScreenshot: true));
         }
 
         await page.FillAsync("[data-testid='loginEmail']", username);
@@ -212,7 +225,8 @@ public class ThgScrapingService
 
         if (ContainsSecurityChallenge(contentAfterLogin))
         {
-            return ThgScrapingResult.Fail("Nach Login wurde eine Sicherheitsabfrage erkannt.");
+            return ThgScrapingResult.Fail(await DescribeChallengeAsync(
+                page, contentAfterLogin, "Nach Login", captureScreenshot: false));
         }
 
         if (currentUrl.Contains("login", StringComparison.OrdinalIgnoreCase))
@@ -239,7 +253,8 @@ public class ThgScrapingService
 
         if (ContainsSecurityChallenge(referralContent))
         {
-            return ThgScrapingResult.Fail("Sicherheitsabfrage auf Referral-Seite erkannt.");
+            return ThgScrapingResult.Fail(await DescribeChallengeAsync(
+                page, referralContent, "Referral-Seite", captureScreenshot: false));
         }
 
         var referralTitle = await page.TitleAsync();
@@ -285,15 +300,103 @@ public class ThgScrapingService
         }
     }
 
-    private static bool ContainsSecurityChallenge(string html)
-    {
-        var value = html.ToLowerInvariant();
+    private static readonly string[] SecurityTerms =
+    [
+        "captcha",
+        "cloudflare",
+        "sicherheitsabfrage",
+        "ich bin kein roboter",
+        "verify you are human"
+    ];
 
-        return value.Contains("captcha")
-            || value.Contains("cloudflare")
-            || value.Contains("sicherheitsabfrage")
-            || value.Contains("ich bin kein roboter")
-            || value.Contains("verify you are human");
+    private static string[] FindSecurityTerms(string value) =>
+        SecurityTerms.Where(term =>
+            value.Contains(term, StringComparison.OrdinalIgnoreCase)).ToArray();
+
+    // Do not weaken the existing safety gate based on diagnostics alone.
+    private static bool ContainsSecurityChallenge(string html) =>
+        FindSecurityTerms(html).Length > 0;
+
+    private async Task<string> DescribeChallengeAsync(
+        IPage page, string html, string stage, bool captureScreenshot)
+    {
+        var htmlHits = string.Join(", ", FindSecurityTerms(html));
+        var visibleHits = "nicht ermittelbar";
+        var loginForm = "nicht ermittelbar";
+        var origin = "unbekannt";
+        var title = "nicht ermittelt";
+        var screenshot = "nicht gespeichert";
+
+        try
+        {
+            // Only known terms are reported, never the full page text.
+            var visibleText = await page.Locator("body").InnerTextAsync(
+                new LocatorInnerTextOptions { Timeout = 5000 });
+            var matches = FindSecurityTerms(visibleText);
+            visibleHits = matches.Length == 0 ? "keine" : string.Join(", ", matches);
+
+            var emailVisible = await page.Locator("[data-testid='loginEmail']").First.IsVisibleAsync();
+            var passwordVisible = await page.Locator("#password").First.IsVisibleAsync();
+            loginForm = emailVisible && passwordVisible ? "sichtbar" : "nicht sichtbar";
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("THG Diagnose: Seitenmerkmale nicht lesbar ({ErrorType}).",
+                ex.GetType().Name);
+        }
+
+        if (Uri.TryCreate(page.Url, UriKind.Absolute, out var currentUri))
+        {
+            // No query strings, tokens or credentials in logs.
+            origin = currentUri.GetComponents(UriComponents.SchemeAndServer, UriFormat.UriEscaped);
+        }
+
+        // Only capture the fresh page before submitting credentials, and only
+        // during an explicitly requested health check. Never capture referrals.
+        if (captureScreenshot && stage == "Vor Login")
+        {
+            try
+            {
+                title = await page.TitleAsync();
+
+                var directory = Path.Combine(Path.GetTempPath(), "toolbox-thg-diagnostics");
+                if (OperatingSystem.IsWindows())
+                    Directory.CreateDirectory(directory);
+                else
+                {
+                    Directory.CreateDirectory(directory,
+                        UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                    File.SetUnixFileMode(directory,
+                        UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                }
+
+                // Keep only the latest diagnostic image; no public web directory.
+                var path = Path.Combine(directory, "login-challenge.png");
+                var image = await page.ScreenshotAsync(new PageScreenshotOptions
+                {
+                    Timeout = 10000,
+                    Mask = new[] { page.Locator("input, textarea, [contenteditable]") }
+                });
+                await File.WriteAllBytesAsync(path, image);
+                if (!OperatingSystem.IsWindows())
+                    File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+
+                screenshot = path;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning("THG Diagnose: Screenshot nicht gespeichert ({ErrorType}).",
+                    ex.GetType().Name);
+            }
+        }
+
+        _logger.LogWarning(
+            "THG Scraping-Diagnose: Phase={Stage}; Origin={Origin}; Titel={Title}; HTML-Treffer={HtmlHits}; Sichtbarer Text={VisibleHits}; Login-Formular={LoginForm}; Screenshot={Screenshot}. Versand bleibt gesperrt.",
+            stage, origin, title, htmlHits, visibleHits, loginForm, screenshot);
+
+        return $"Sicherheitsabfrage oder Captcha erkannt ({stage}). " +
+            $"HTML-Treffer: {htmlHits}; sichtbare Treffer: {visibleHits}; " +
+            $"Login-Formular: {loginForm}. Details im Serverlog. Versand bleibt gesperrt.";
     }
 }
 
